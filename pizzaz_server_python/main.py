@@ -9,7 +9,9 @@ handlers into an HTTP/SSE stack so you can run the server with uvicorn on port
 
 from __future__ import annotations
 
+import asyncio
 import os
+import time
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
@@ -20,6 +22,12 @@ import mcp.types as types
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+
+# Payment processing store (in-memory)
+# Maps order_id -> {"started_at": float}
+PAYMENT_STORE: Dict[str, Dict[str, Any]] = {}
+PAYMENT_PROCESSING_TIME = 10.0  # seconds
 
 
 @dataclass(frozen=True)
@@ -124,6 +132,18 @@ class PizzaInput(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
 
+class FinalizePaymentInput(BaseModel):
+    """Schema for finalize_payment tool."""
+
+    order_id: str = Field(
+        ...,
+        alias="orderId",
+        description="ID of the order to finalize payment for.",
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+
 def _split_env_list(value: str | None) -> List[str]:
     if not value:
         return []
@@ -158,6 +178,19 @@ TOOL_INPUT_SCHEMA: Dict[str, Any] = {
         }
     },
     "required": ["pizzaTopping"],
+    "additionalProperties": False,
+}
+
+
+FINALIZE_PAYMENT_INPUT_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "orderId": {
+            "type": "string",
+            "description": "ID of the order to finalize payment for.",
+        },
+    },
+    "required": ["orderId"],
     "additionalProperties": False,
 }
 
@@ -199,6 +232,39 @@ async def _list_tools() -> List[types.Tool]:
             },
         )
         for widget in widgets
+    ] + [
+        types.Tool(
+            name="start_payment",
+            title="Start Payment",
+            description="Start payment processing for an order.",
+            inputSchema=deepcopy(FINALIZE_PAYMENT_INPUT_SCHEMA),
+            _meta={
+                "openai/outputTemplate": "ui://widget/pizza-shop.html",
+                "openai/toolInvocation/invoking": "Starting payment...",
+                "openai/toolInvocation/invoked": "Payment started",
+            },
+            annotations={
+                "destructiveHint": False,
+                "openWorldHint": False,
+                "readOnlyHint": False,
+            },
+        ),
+        types.Tool(
+            name="check_payment_status",
+            title="Check Payment Status",
+            description="Check the current status of a payment.",
+            inputSchema=deepcopy(FINALIZE_PAYMENT_INPUT_SCHEMA),
+            _meta={
+                "openai/outputTemplate": "ui://widget/pizza-shop.html",
+                "openai/toolInvocation/invoking": "Checking payment status...",
+                "openai/toolInvocation/invoked": "Status retrieved",
+            },
+            annotations={
+                "destructiveHint": False,
+                "openWorldHint": False,
+                "readOnlyHint": True,
+            },
+        ),
     ]
 
 
@@ -255,32 +321,82 @@ async def _handle_read_resource(req: types.ReadResourceRequest) -> types.ServerR
 
 
 async def _call_tool_request(req: types.CallToolRequest) -> types.ServerResult:
-    widget = WIDGETS_BY_ID.get(req.params.name)
+    tool_name = req.params.name
+    arguments = req.params.arguments or {}
+
+    # Handle start_payment tool
+    if tool_name == "start_payment":
+        try:
+            payload = FinalizePaymentInput.model_validate(arguments)
+        except ValidationError as exc:
+            return types.ServerResult(
+                types.CallToolResult(
+                    content=[types.TextContent(type="text", text=f"Input validation error: {exc.errors()}")],
+                    isError=True,
+                )
+            )
+
+        order_id = payload.order_id
+
+        # Start new payment processing (or reset if already exists)
+        PAYMENT_STORE[order_id] = {"started_at": time.monotonic()}
+
+        return types.ServerResult(
+            types.CallToolResult(
+                content=[types.TextContent(type="text", text=f"Payment started for order {order_id}.")],
+                structuredContent={"orderId": order_id, "status": "in_progress"},
+                _meta={"openai/toolInvocation/invoking": "Starting payment...", "openai/toolInvocation/invoked": "Payment started"},
+            )
+        )
+
+    # Handle check_payment_status tool
+    if tool_name == "check_payment_status":
+        try:
+            payload = FinalizePaymentInput.model_validate(arguments)
+        except ValidationError as exc:
+            return types.ServerResult(
+                types.CallToolResult(
+                    content=[types.TextContent(type="text", text=f"Input validation error: {exc.errors()}")],
+                    isError=True,
+                )
+            )
+
+        order_id = payload.order_id
+        order_info = PAYMENT_STORE.get(order_id)
+
+        if order_info is None:
+            status = "not_found"
+        else:
+            time_elapsed = time.monotonic() - order_info["started_at"]
+            if time_elapsed < PAYMENT_PROCESSING_TIME:
+                status = "in_progress"
+            else:
+                status = "paid"
+
+        return types.ServerResult(
+            types.CallToolResult(
+                content=[types.TextContent(type="text", text=status)],
+                structuredContent={"orderId": order_id, "status": status},
+                _meta={"openai/toolInvocation/invoking": "Checking payment status...", "openai/toolInvocation/invoked": "Status retrieved"},
+            )
+        )
+
+    # Handle widget-based tools
+    widget = WIDGETS_BY_ID.get(tool_name)
     if widget is None:
         return types.ServerResult(
             types.CallToolResult(
-                content=[
-                    types.TextContent(
-                        type="text",
-                        text=f"Unknown tool: {req.params.name}",
-                    )
-                ],
+                content=[types.TextContent(type="text", text=f"Unknown tool: {tool_name}")],
                 isError=True,
             )
         )
 
-    arguments = req.params.arguments or {}
     try:
         payload = PizzaInput.model_validate(arguments)
     except ValidationError as exc:
         return types.ServerResult(
             types.CallToolResult(
-                content=[
-                    types.TextContent(
-                        type="text",
-                        text=f"Input validation error: {exc.errors()}",
-                    )
-                ],
+                content=[types.TextContent(type="text", text=f"Input validation error: {exc.errors()}")],
                 isError=True,
             )
         )
@@ -290,12 +406,7 @@ async def _call_tool_request(req: types.CallToolRequest) -> types.ServerResult:
 
     return types.ServerResult(
         types.CallToolResult(
-            content=[
-                types.TextContent(
-                    type="text",
-                    text=widget.response_text,
-                )
-            ],
+            content=[types.TextContent(type="text", text=widget.response_text)],
             structuredContent={"pizzaTopping": topping},
             _meta=meta,
         )

@@ -41,7 +41,7 @@ type CartItem = {
 };
 
 type PizzazCartWidgetState = {
-  state?: "checkout" | null;
+  state?: "checkout" | "payment" | null;
   cartItems?: CartItem[];
   selectedCartItemId?: string | null;
 };
@@ -509,6 +509,76 @@ function CheckoutDetailsPanel({
   );
 }
 
+type PaymentPanelProps = {
+  total: number;
+  orderId?: string | null;
+  paymentStatus?: "in_progress" | "paid" | "failed" | null;
+};
+
+function PaymentPanel() {
+  const [status, setStatus] = useState<string>("idle");
+  const [response, setResponse] = useState<unknown>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [orderId] = useState(() => `order-${Date.now()}`);
+  const pollingRef = useRef<number | null>(null);
+
+  const startPayment = useCallback(async () => {
+    try {
+      setStatus("starting...");
+      const res = await window.openai.callTool("start_payment", { orderId });
+      console.log("start_payment response:", res);
+      setResponse(res?.structuredContent);
+      const s = (res?.structuredContent as { status?: string })?.status;
+      if (s) setStatus(s);
+    } catch (err) {
+      setError(String(err));
+    }
+  }, [orderId]);
+
+  const checkStatus = useCallback(async () => {
+    try {
+      const res = await window.openai.callTool("check_payment_status", { orderId });
+      console.log("check_payment_status response:", res);
+      setResponse(res?.structuredContent);
+      const s = (res?.structuredContent as { status?: string })?.status;
+      if (s) {
+        setStatus(s);
+        // Stop polling only when status is NOT in_progress (e.g., "paid", "failed", "not_found")
+        if (s !== "in_progress") {
+          if (pollingRef.current) {
+            clearInterval(pollingRef.current);
+            pollingRef.current = null;
+          }
+        }
+      }
+    } catch (err) {
+      console.error("check_payment_status error:", err);
+    }
+  }, [orderId]);
+
+  useEffect(() => {
+    startPayment();
+    return () => {
+      if (pollingRef.current) clearInterval(pollingRef.current);
+    };
+  }, [startPayment]);
+
+  useEffect(() => {
+    if (status === "in_progress" && !pollingRef.current) {
+      pollingRef.current = window.setInterval(checkStatus, 2000);
+    }
+  }, [status, checkStatus]);
+
+  return (
+    <div className="flex flex-col gap-4 px-6 py-8">
+      <h2 className="text-lg font-semibold text-black">Payment</h2>
+      <div className="text-sm text-black/70">Order ID: {orderId}</div>
+      <div className="text-sm text-black">Status: {status}</div>
+      {error && <div className="text-sm text-red-500">Error: {error}</div>}
+    </div>
+  );
+}
+
 function App() {
   const maxHeight = useMaxHeight() ?? undefined;
   const displayMode = useDisplayMode();
@@ -643,9 +713,11 @@ function App() {
       : null;
 
   const isCartModalView = isModalView && modalState === "cart";
+  const isPaymentModalView = isModalView && modalState === "payment";
   const shouldShowCheckoutOnly =
-    isCheckoutRoute || (isModalView && !isCartModalView);
+    isCheckoutRoute || (isModalView && !isCartModalView && !isPaymentModalView);
   const wasModalViewRef = useRef(isModalView);
+  const hasInitializedRef = useRef(false);
 
   useEffect(() => {
     if (!viewParams || typeof viewParams !== "object") {
@@ -776,8 +848,21 @@ function App() {
     [isModalView]
   );
 
+  const openPaymentModal = useCallback(
+    (anchorElement?: HTMLElement | null) => {
+      console.log("dupa");
+      requestModalWithAnchor({
+        title: "Payment",
+        params: { state: "payment" },
+        anchorElement,
+      });
+    },
+    [requestModalWithAnchor]
+  );
+
   const openCheckoutModal = useCallback(
     (anchorElement?: HTMLElement | null) => {
+      console.log("dupa");
       requestModalWithAnchor({
         title: "Checkout",
         params: { state: "checkout" },
@@ -1082,7 +1167,7 @@ function App() {
         return;
       }
 
-      openCheckoutModal(anchorElement);
+      openPaymentModal(anchorElement);
     },
     [
       cartSummarySubtotal,
@@ -1131,6 +1216,12 @@ function App() {
     selectedCartItem != null && !isFullscreen;
 
   useEffect(() => {
+    // Skip the first render to avoid auto-opening modal on initial load
+    if (!hasInitializedRef.current) {
+      hasInitializedRef.current = true;
+      return;
+    }
+
     if (isCheckoutRoute) {
       return;
     }
@@ -1407,6 +1498,10 @@ function App() {
     );
   }
 
+  if (isPaymentModalView && !isCheckoutRoute) {
+    return <PaymentPanel />;
+  }
+
   const checkoutPanel = (
     <div
       className={
@@ -1480,3 +1575,4 @@ createRoot(document.getElementById("pizzaz-shop-root")!).render(
     <App />
   </BrowserRouter>
 );
+
